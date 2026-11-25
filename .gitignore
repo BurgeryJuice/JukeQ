@@ -1,0 +1,7 @@
+# .gitignore
+*.o
+*.exe
+*.out
+test_pq
+smart_party_queue
+.DS_Store
