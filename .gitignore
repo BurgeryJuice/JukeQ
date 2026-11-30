@@ -1,5 +1,4 @@
 # .gitignore
 .venv/
 .streamlit/
-*.db
 *.exe
