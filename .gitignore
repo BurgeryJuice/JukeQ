@@ -1,7 +1,5 @@
 # .gitignore
-*.o
+.venv/
+.streamlit/
+*.db
 *.exe
-*.out
-test_pq
-smart_party_queue
-.DS_Store

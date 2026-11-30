@@ -89,6 +89,10 @@ int main(void)
             snprintf(t.artist, MAX_STR_LEN, "%s", f[3]);
             snprintf(t.added_by, MAX_STR_LEN, "%s", f[4]);
             t.votes = atoi(f[5]);
+            if (t.votes < 0)
+                t.votes = 0;
+            if (t.votes > 2)
+                t.votes = 2;
             t.energy = atof(f[6]);
             if (t.energy < 0.0)
                 t.energy = 0.0;
