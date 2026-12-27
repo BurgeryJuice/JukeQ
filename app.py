@@ -10,6 +10,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -21,6 +22,13 @@ EXE = next(
     ROOT / ("smart_party_queue.exe" if os.name == "nt" else "smart_party_queue"),
 )
 VIBES = {"Warm-Up": 0, "Peak Hype": 1, "Wind-Down": 2}
+VIBE_LABELS = {value: label for label, value in VIBES.items()}
+TIME_WEIGHT = 0.005
+SCORE_COLORS = {
+    "Votes": "#c9ff4a",
+    "Wait bonus": "#48bfe3",
+    "Vibe bonus": "#ff9f43",
+}
 DEMO_TRACKS = [
     ("Blinding Lights", "The Weeknd", "Ana", 2, 0.80),
     ("Weightless", "Marconi Union", "Ben", 1, 0.05),
@@ -42,7 +50,7 @@ def apply_theme():
         """<style>
         #MainMenu, header, footer, [data-testid="stSidebar"] { visibility:hidden; display:none; }
         .stApp { background:#08090c; color:#f5f3ee; }
-        .block-container { max-width:1160px; padding:1.4rem 2rem 4rem; }
+        .block-container { max-width:1240px; padding:1.4rem 2rem 4rem; }
         .topline { margin:0 0 1.5rem; padding-bottom:1.15rem; border-bottom:1px solid #25272d; }
         .brand { color:#f5f3ee; font-size:1.35rem; font-weight:800; letter-spacing:-.05em; }
         .brand-mark { color:#c9ff4a; margin-right:.42rem; }.online { color:#a5aa9e; font-size:.82rem; margin-top:.18rem; }
@@ -53,9 +61,26 @@ def apply_theme():
         .hero h1 { margin:.5rem 0 .45rem; font-size:3.25rem; line-height:1; letter-spacing:-.075em; max-width:580px; }
         .hero p { color:#b9bdc3; margin:0; font-size:1rem; max-width:520px; }
         .section-label { color:#a5aa9e; font-weight:700; font-size:.76rem; letter-spacing:.12em; text-transform:uppercase; margin:1.25rem 0 .6rem; }
-        .track-card { padding:.78rem .85rem; border:1px solid #292c33; border-radius:14px; background:#111317; margin-bottom:.5rem; }
+        .track-card { display:flex; align-items:center; gap:.75rem; padding:.78rem .85rem; border:1px solid #292c33; border-radius:14px; background:#111317; margin-bottom:.5rem; }
+        .track-cover { width:44px; height:44px; border-radius:8px; object-fit:cover; flex-shrink:0; border:1px solid #2f343d; }
+        .track-body { min-width:0; flex:1; }
         .track-title { color:#f5f3ee; font-weight:750; font-size:1rem; margin-bottom:.16rem; }.track-meta { color:#92979e; font-size:.82rem; }
-        .now-playing { border:1px solid #506333; background:linear-gradient(100deg,#1a2215,#111a14); border-radius:15px; padding:.8rem 1rem; margin-bottom:.65rem; }
+        .track-reason { color:#b7bcc4; font-size:.76rem; margin-top:.22rem; }
+        .now-playing { display:flex; align-items:center; gap:.85rem; border:1px solid #506333; background:linear-gradient(100deg,#1a2215,#111a14); border-radius:15px; padding:.8rem 1rem; margin-bottom:.65rem; }
+        .now-playing-cover { width:54px; height:54px; border-radius:10px; object-fit:cover; flex-shrink:0; border:1px solid #506333; }
+        .why-panel { background:#111317; border:1px solid #292c33; border-radius:14px; padding:.75rem .95rem; margin:.25rem 0 .9rem; }
+        .why-headline { color:#f5f3ee; font-size:.88rem; font-weight:650; margin-bottom:.25rem; }
+        .why-sub { color:#9aa0a8; font-size:.78rem; margin-bottom:.5rem; }
+        .micro-bar { display:flex; height:9px; width:100%; border-radius:999px; overflow:hidden; background:#1d2027; margin:.35rem 0 .45rem; }
+        .micro-legend { display:flex; flex-wrap:wrap; gap:.85rem; font-size:.74rem; color:#b9bdc3; }
+        .micro-dot { display:inline-block; width:8px; height:8px; border-radius:2px; margin-right:5px; vertical-align:middle; }
+        .analytics-card { background:#111317; border:1px solid #292c33; border-radius:16px; padding:.9rem 1rem .6rem; margin-top:.75rem; }
+        .match-card { display:flex; align-items:center; gap:.75rem; padding:.6rem .72rem; border:1px solid #2d3139; border-radius:12px; background:#15181e; margin-bottom:.35rem; }
+        .match-card.top-match { border-color:#506333; background:linear-gradient(100deg,#182014,#14171d); }
+        .match-cover { width:50px; height:50px; border-radius:8px; object-fit:cover; flex-shrink:0; border:1px solid #30343e; }
+        .match-badge { display:inline-block; padding:1px 7px; border-radius:999px; font-size:.66rem; font-weight:700; letter-spacing:.04em; text-transform:uppercase; margin-left:6px; vertical-align:middle; }
+        .badge-best { background:rgba(201,255,74,.16); color:#c9ff4a; border:1px solid rgba(201,255,74,.35); }
+        .badge-warn { background:rgba(255,159,67,.16); color:#ff9f43; border:1px solid rgba(255,159,67,.35); }
         div[data-testid="stMetric"] { background:#111317; border:1px solid #292c33; border-radius:14px; padding:.48rem .8rem; }
         .stMetric label { color:#92979e !important; }.stMetric [data-testid="stMetricValue"] { font-size:1.4rem; }
         .stButton > button { border-radius:9px; border:1px solid #363a42; background:#181b20; color:#f5f3ee; font-weight:700; }
@@ -170,7 +195,7 @@ def clean(value):
 
 
 def build_script(operations, vibe, now):
-    lines = ["INIT\t16\t0.005", f"VIBE\t{vibe}"]
+    lines = [f"INIT\t16\t{TIME_WEIGHT}", f"VIBE\t{vibe}"]
     for operation in operations:
         lines.append(f"AT\t{operation['ts']}")
         if operation["kind"] == "ADD":
@@ -201,14 +226,247 @@ def run_c(script):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def find_preview(title, artist):
-    query = urllib.parse.urlencode({"term": f"{title} {artist}", "media": "music", "entity": "song", "limit": 1})
+def search_tracks(title, artist, limit=5):
+    term = " ".join(part.strip() for part in (title, artist) if part and part.strip())
+    query = urllib.parse.urlencode({"term": term, "media": "music", "entity": "song", "limit": limit})
     try:
         with urllib.request.urlopen(f"https://itunes.apple.com/search?{query}", timeout=6) as response:
-            matches = json.load(response).get("results", [])
+            raw_results = json.load(response).get("results", [])
     except Exception:
-        return None
-    return {"preview": matches[0]["previewUrl"]} if matches and matches[0].get("previewUrl") else None
+        return [], True
+    matches = []
+    for item in raw_results:
+        track_name = (item.get("trackName") or "").strip()
+        artist_name = (item.get("artistName") or "").strip()
+        if not track_name or not artist_name:
+            continue
+        release_date = item.get("releaseDate") or ""
+        matches.append(
+            {
+                "title": track_name,
+                "artist": artist_name,
+                "album": (item.get("collectionName") or "").strip(),
+                "genre": (item.get("primaryGenreName") or "").strip(),
+                "year": release_date[:4] if len(release_date) >= 4 else "",
+                "duration_ms": item.get("trackTimeMillis") or 0,
+                "artwork": item.get("artworkUrl100") or "",
+                "preview": item.get("previewUrl") or "",
+            }
+        )
+    return matches, False
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def find_preview(title, artist):
+    matches, _ = search_tracks(title, artist, limit=1)
+    if matches and matches[0].get("preview"):
+        return {"preview": matches[0]["preview"], "artwork": matches[0].get("artwork", "")}
+    return None
+
+
+def format_duration_ms(duration_ms):
+    if not duration_ms:
+        return ""
+    seconds = max(0, int(round(duration_ms / 1000)))
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def format_wait_seconds(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, rem = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m {rem:02d}s"
+    hours, rem_min = divmod(minutes, 60)
+    return f"{hours}h {rem_min:02d}m"
+
+
+def short_label(text, max_len=24):
+    return text if len(text) <= max_len else text[: max_len - 1].rstrip() + "…"
+
+
+def enrich_queue_scores(queue, operations, vibe, now):
+    meta_by_id = {}
+    for operation in operations:
+        if operation["kind"] == "ADD":
+            meta_by_id[operation["id"]] = operation
+
+    vibe_label = VIBE_LABELS.get(vibe, "Warm-Up")
+    enriched = []
+    for track in queue:
+        meta = meta_by_id.get(track["id"], {})
+        energy = float(meta.get("energy", track["energy"]))
+        if vibe == 1:
+            vibe_bonus = energy * 3.0
+        elif vibe == 2:
+            vibe_bonus = (1.0 - energy) * 3.0
+        else:
+            vibe_bonus = 1.0
+
+        wait_seconds = max(0, now - int(meta["ts"])) if "ts" in meta else 0
+        # Keep stacked components aligned to the C engine's reported score (%.2f)
+        vibe_pts = round(vibe_bonus, 2)
+        vote_pts = float(track["votes"])
+        wait_pts = round(max(0.0, round(track["score"] - vote_pts - vibe_pts, 2)), 2)
+
+        enriched.append(
+            {
+                **track,
+                "energy": energy,
+                "vote_pts": vote_pts,
+                "wait_pts": wait_pts,
+                "vibe_pts": vibe_pts,
+                "wait_seconds": wait_seconds,
+                "wait_label": format_wait_seconds(wait_seconds) if "ts" in meta else "—",
+                "vibe_label": vibe_label,
+                "artwork": meta.get("artwork", ""),
+                "preview": meta.get("preview", ""),
+                "album": meta.get("album", ""),
+            }
+        )
+    return enriched
+
+
+def explain_winner(top, runner_up=None):
+    parts = [
+        ("crowd votes", top["vote_pts"]),
+        ("wait time", top["wait_pts"]),
+        (f"{top['vibe_label']} vibe match", top["vibe_pts"]),
+    ]
+    dominant_label, dominant_val = max(parts, key=lambda item: item[1])
+    if top["vote_pts"] == 0 and top["wait_pts"] == 0:
+        headline = f"Next up via {top['vibe_label']} boost (+{top['vibe_pts']:.2f})"
+    else:
+        headline = f"Next up mainly due to {dominant_label} ({dominant_val:+.2f} pts)"
+
+    if runner_up is None:
+        return headline, f"Only track in the queue · total score {top['score']:.2f}"
+
+    margin = top["score"] - runner_up["score"]
+    if margin <= 0.005:
+        return headline, f"Tied with #{runner_up['rank']} {runner_up['title']} at {top['score']:.2f} pts"
+
+    deltas = [
+        ("votes", top["vote_pts"] - runner_up["vote_pts"]),
+        ("wait time", top["wait_pts"] - runner_up["wait_pts"]),
+        (top["vibe_label"], top["vibe_pts"] - runner_up["vibe_pts"]),
+    ]
+    edge_label, edge_val = max(deltas, key=lambda item: item[1])
+    if edge_val > 0.005:
+        return headline, f"+{margin:.2f} ahead of #{runner_up['rank']} {runner_up['title']} (biggest edge: {edge_label} {edge_val:+.2f})"
+    return headline, f"+{margin:.2f} ahead of #{runner_up['rank']} {runner_up['title']}"
+
+
+def render_micro_score_bar(track):
+    segments = [
+        ("Votes", max(0.0, track["vote_pts"]), SCORE_COLORS["Votes"]),
+        ("Wait bonus", max(0.0, track["wait_pts"]), SCORE_COLORS["Wait bonus"]),
+        ("Vibe bonus", max(0.0, track["vibe_pts"]), SCORE_COLORS["Vibe bonus"]),
+    ]
+    total = sum(val for _, val, _ in segments) or 1.0
+    bars_html = "".join(
+        f"<div style='width:{(val / total) * 100:.2f}%;background:{color};' title='{label}: {val:.2f}'></div>"
+        for label, val, color in segments
+        if val > 0
+    )
+    legend_html = (
+        f"<span><i class='micro-dot' style='background:{SCORE_COLORS['Votes']}'></i>Votes {track['vote_pts']:.0f}</span>"
+        f"<span><i class='micro-dot' style='background:{SCORE_COLORS['Wait bonus']}'></i>Wait +{track['wait_pts']:.2f} ({html.escape(track['wait_label'])})</span>"
+        f"<span><i class='micro-dot' style='background:{SCORE_COLORS['Vibe bonus']}'></i>{html.escape(track['vibe_label'])} +{track['vibe_pts']:.2f}</span>"
+    )
+    return f"<div class='micro-bar'>{bars_html}</div><div class='micro-legend'>{legend_html}</div>"
+
+
+def render_score_breakdown_chart(queue):
+    y_order = [f"#{t['rank']} {short_label(t['title'])}" for t in queue]
+    rows = []
+    for t, label in zip(queue, y_order):
+        total = t["score"] if t["score"] > 0 else 1.0
+        for order_idx, (component, pts) in enumerate(
+            [
+                ("Votes", max(0.0, t["vote_pts"])),
+                ("Wait bonus", max(0.0, t["wait_pts"])),
+                ("Vibe bonus", max(0.0, t["vibe_pts"])),
+            ]
+        ):
+            rows.append(
+                {
+                    "TrackLabel": label,
+                    "FullTitle": f"#{t['rank']} {t['title']} — {t['artist']}",
+                    "Rank": t["rank"],
+                    "Component": component,
+                    "Order": order_idx,
+                    "Points": round(pts, 2),
+                    "Total": round(t["score"], 2),
+                    "Share": round((pts / total) * 100, 1),
+                    "Wait": t["wait_label"],
+                    "Energy": round(t["energy"], 2),
+                }
+            )
+    df = pd.DataFrame(rows)
+    height = max(175, len(queue) * 42 + 64)
+    chart = (
+        alt.Chart(df)
+        .mark_bar(cornerRadiusEnd=3, size=24)
+        .encode(
+            x=alt.X(
+                "sum(Points):Q",
+                title="Queue score points",
+                axis=alt.Axis(gridColor="#25272d", labelColor="#9aa0a8", titleColor="#a5aa9e", tickMinStep=1),
+            ),
+            y=alt.Y(
+                "TrackLabel:N",
+                sort=y_order,
+                title=None,
+                axis=alt.Axis(labelColor="#f5f3ee", labelFontSize=12, labelLimit=180, domain=False, ticks=False),
+            ),
+            color=alt.Color(
+                "Component:N",
+                scale=alt.Scale(
+                    domain=list(SCORE_COLORS.keys()),
+                    range=list(SCORE_COLORS.values()),
+                ),
+                legend=alt.Legend(
+                    orient="top",
+                    title=None,
+                    labelColor="#d5d8de",
+                    symbolType="square",
+                    symbolSize=110,
+                ),
+            ),
+            order=alt.Order("Order:Q", sort="ascending"),
+            tooltip=[
+                alt.Tooltip("FullTitle:N", title="Track"),
+                alt.Tooltip("Component:N", title="Factor"),
+                alt.Tooltip("Points:Q", title="Points", format=".2f"),
+                alt.Tooltip("Share:Q", title="Share of score (%)", format=".1f"),
+                alt.Tooltip("Total:Q", title="Total score", format=".2f"),
+                alt.Tooltip("Wait:N", title="Wait time"),
+                alt.Tooltip("Energy:Q", title="Energy", format=".2f"),
+            ],
+        )
+        .properties(height=height)
+        .configure(background="#111317")
+        .configure_view(strokeWidth=0, fill="#111317")
+        .configure_axis(domainColor="#2a2e36", tickColor="#2a2e36")
+    )
+    st.altair_chart(chart, width="stretch", theme=None)
+
+
+def is_already_queued(queue, title, artist):
+    t_key = title.strip().lower()
+    a_key = artist.strip().lower()
+    return any(
+        item["title"].strip().lower() == t_key and item["artist"].strip().lower() == a_key
+        for item in queue
+    )
+
+
+def track_cover_html(url, css_class="track-cover"):
+    if not url:
+        return ""
+    return f"<img class='{css_class}' src='{html.escape(url, quote=True)}' alt='' />"
 
 
 def feedback_for(error):
@@ -262,84 +520,244 @@ if build_error:
 voter_id = f"{display_name.strip() or 'guest'}@{user_id}"
 touch_visitor(user_id, display_name.strip())
 
+def clear_confirm_dialog():
+    st.session_state["show_confirm_dialog"] = False
+    st.session_state["pending_request"] = None
+    st.session_state["dialog_error"] = None
+
+
+def commit_track_add(title, artist, by, votes, energy, vibe_value, artwork="", preview="", album=""):
+    operation = {
+        "kind": "ADD",
+        "id": allocate_track_id(),
+        "title": title.strip(),
+        "artist": artist.strip(),
+        "by": by.strip() or "guest",
+        "votes": int(votes),
+        "energy": float(energy),
+    }
+    if artwork:
+        operation["artwork"] = artwork
+    if preview:
+        operation["preview"] = preview
+    if album:
+        operation["album"] = album
+    if attempt_operation(operation, vibe_value):
+        clear_confirm_dialog()
+        st.session_state["request_nonce"] = st.session_state.get("request_nonce", 0) + 1
+        st.session_state["toast_message"] = f"Added {title.strip()} by {artist.strip()} to the queue."
+        st.rerun()
+    st.session_state["dialog_error"] = st.session_state.get("action_feedback") or "Could not add this track."
+
+
+@st.dialog("Confirm your song", width="medium", on_dismiss=clear_confirm_dialog)
+def confirm_song_dialog(vibe_value):
+    pending = st.session_state.get("pending_request")
+    if not pending:
+        st.info("No song selected yet.")
+        if st.button("Close", width="stretch"):
+            clear_confirm_dialog()
+            st.rerun()
+        return
+
+    req_title = pending["title"]
+    req_artist = pending["artist"]
+    req_by = pending["by"]
+    req_votes = pending["votes"]
+    req_energy = pending["energy"]
+
+    st.caption(
+        f"Searching for **{req_title}** by **{req_artist}** · Starting votes: **{req_votes}** · Energy: **{req_energy:.2f}**"
+    )
+
+    if st.session_state.get("dialog_error"):
+        st.error(st.session_state["dialog_error"], icon=":material/error:")
+
+    with st.spinner("Finding matching songs…"):
+        matches, lookup_failed = search_tracks(req_title, req_artist, limit=5)
+
+    try:
+        live_queue, _, _ = run_c(build_script(room_operations(), vibe_value, int(time.time())))
+    except (OSError, subprocess.TimeoutExpired):
+        live_queue = []
+
+    if lookup_failed:
+        st.warning("Song lookup is temporarily unavailable. You can still add your song as typed below.")
+    elif not matches:
+        st.info("No close matches found. Double-check the spelling or add your song as typed below.")
+    else:
+        for idx, match in enumerate(matches):
+            already = is_already_queued(live_queue, match["title"], match["artist"])
+            card_cls = "match-card top-match" if idx == 0 else "match-card"
+            badges = ""
+            if idx == 0:
+                badges += "<span class='match-badge badge-best'>Best match</span>"
+            if already:
+                badges += "<span class='match-badge badge-warn'>In queue</span>"
+
+            details = [part for part in (match["album"], match["year"], format_duration_ms(match["duration_ms"])) if part]
+            details_text = " · ".join(details)
+            meta_line = html.escape(match["artist"])
+            if details_text:
+                meta_line += f" · {html.escape(details_text)}"
+
+            info_col, btn_col = st.columns([3.8, 1.3], vertical_alignment="center")
+            info_col.markdown(
+                f"<div class='{card_cls}'>{track_cover_html(match['artwork'], 'match-cover')}"
+                f"<div class='track-body'><div class='track-title'>{html.escape(match['title'])}{badges}</div>"
+                f"<div class='track-meta'>{meta_line}</div></div></div>",
+                unsafe_allow_html=True,
+            )
+            if btn_col.button(
+                "Confirm & Add" if idx == 0 else "Select & Add",
+                key=f"confirm-match-{idx}",
+                type="primary" if idx == 0 else "secondary",
+                width="stretch",
+            ):
+                commit_track_add(
+                    match["title"],
+                    match["artist"],
+                    req_by,
+                    req_votes,
+                    req_energy,
+                    vibe_value,
+                    artwork=match["artwork"],
+                    preview=match["preview"],
+                    album=match["album"],
+                )
+            if match["preview"]:
+                with st.expander(f"Preview {match['title']}", expanded=False):
+                    st.audio(match["preview"])
+
+    st.divider()
+    fallback_col, cancel_col = st.columns([2, 1])
+    if fallback_col.button(
+        f'Add as typed: "{short_label(req_title, 22)}"',
+        key="confirm-manual-add",
+        width="stretch",
+    ):
+        commit_track_add(req_title, req_artist, req_by, req_votes, req_energy, vibe_value)
+    if cancel_col.button("Cancel", key="confirm-cancel", width="stretch"):
+        clear_confirm_dialog()
+        st.rerun()
+
+
 st.markdown("""<section class="hero"><div class="eyebrow">COLLABORATIVE PLAYLIST</div><h1>Let the room choose.</h1><p>Every request is live. Rally votes and move the song you want to hear to the front.</p></section>""", unsafe_allow_html=True)
+
+if st.session_state.get("toast_message"):
+    st.toast(st.session_state.pop("toast_message"))
+
+queue_column, add_column = st.columns([1.75, 1], gap="large")
 
 
 @st.fragment(run_every="5s")
 def live_room():
     touch_visitor(user_id, display_name.strip())
     operations = room_operations()
+    now = int(time.time())
+    vibe_value = VIBES[vibe_label]
     try:
-        queue, played, errors = run_c(build_script(operations, VIBES[vibe_label], int(time.time())))
+        raw_queue, played, errors = run_c(build_script(operations, vibe_value, now))
     except (OSError, subprocess.TimeoutExpired) as error:
         st.error(f"Queue engine unavailable: {error}")
         return
+
+    queue = enrich_queue_scores(raw_queue, operations, vibe_value, now)
 
     stat_one, stat_two, stat_three = st.columns(3)
     stat_one.metric("Active listeners", active_listener_count())
     stat_two.metric("Queued tracks", len(queue))
     stat_three.metric("Played tonight", len(played))
 
-    queue_column, add_column = st.columns([1.75, 1], gap="large")
-    with add_column:
-        st.markdown("<div class='section-label'>Make a request</div>", unsafe_allow_html=True)
-        with st.form("add_track", clear_on_submit=True):
-            title = st.text_input("Track title", placeholder="Song title")
-            artist = st.text_input("Artist", placeholder="Artist name")
-            votes = st.number_input("Starting votes", min_value=0, max_value=2, value=0)
-            energy = st.slider("Energy", 0.0, 1.0, 0.55, 0.05)
-            submitted = st.form_submit_button("Add to queue", type="primary", width="stretch")
-            if submitted:
-                if not title.strip() or not artist.strip():
-                    st.session_state["action_feedback"] = "Add both a track title and artist."
-                elif attempt_operation({"kind": "ADD", "id": allocate_track_id(), "title": title.strip(), "artist": artist.strip(), "by": display_name.strip() or "guest", "votes": int(votes), "energy": float(energy)}, VIBES[vibe_label]):
-                    st.rerun()
-        st.caption("Start a request with up to 2 votes. Supervote gives a track +3 and refreshes every 10 minutes.")
+    if st.session_state.get("action_feedback"):
+        st.error(st.session_state["action_feedback"], icon=":material/error:")
+    current = current_playback()
+    if current:
+        st.markdown(
+            f"<div class='now-playing'>{track_cover_html(current.get('artwork', ''), 'now-playing-cover')}"
+            f"<div class='track-body'><div class='eyebrow'>PLAYING NOW</div>"
+            f"<div class='track-title'>{html.escape(current['title'])}</div>"
+            f"<div class='track-meta'>{html.escape(current['artist'])} by {html.escape(current['by'])}</div></div></div>",
+            unsafe_allow_html=True,
+        )
+        if current.get("preview"):
+            elapsed = max(0, int(time.time()) - int(current["started_at"]))
+            st.audio(current["preview"], start_time=elapsed, autoplay=True)
 
-    with queue_column:
-        if st.session_state.get("action_feedback"):
-            st.error(st.session_state["action_feedback"], icon=":material/error:")
-        current = current_playback()
-        if current:
-            st.markdown(f"<div class='now-playing'><div class='eyebrow'>PLAYING NOW</div><div class='track-title'>{html.escape(current['title'])}</div><div class='track-meta'>{html.escape(current['artist'])} by {html.escape(current['by'])}</div></div>", unsafe_allow_html=True)
-            if current.get("preview"):
-                elapsed = max(0, int(time.time()) - int(current["started_at"]))
-                st.audio(current["preview"], start_time=elapsed, autoplay=True)
-        st.markdown("<div class='section-label'>The queue</div>", unsafe_allow_html=True)
-        if not queue:
-            st.info("No tracks yet. Be the first person to set the tone.")
-        else:
-            next_track = queue[0]
-            next_info, next_action = st.columns([4, 1], vertical_alignment="center")
-            next_info.markdown(f"<div class='now-playing'><div class='eyebrow'>NEXT UP</div><div class='track-title'>{html.escape(next_track['title'])}</div><div class='track-meta'>{html.escape(next_track['artist'])} by {html.escape(next_track['by'])} | {next_track['votes']} votes</div></div>", unsafe_allow_html=True)
-            if next_action.button("Play", type="primary", width="stretch"):
-                playback = {
-                    **next_track,
-                    **(find_preview(next_track["title"], next_track["artist"]) or {}),
-                    "started_at": int(time.time()),
-                }
-                add_operation("POP")
-                set_playback(playback)
-                st.rerun()
-            high_score = max(track["score"] for track in queue) or 1
-            for track in queue:
-                info, vote_count = st.columns([5, 1], vertical_alignment="center")
-                info.markdown(f"<div class='track-card'><div class='track-title'>#{track['rank']} {html.escape(track['title'])}</div><div class='track-meta'>{html.escape(track['artist'])} by {html.escape(track['by'])}</div></div>", unsafe_allow_html=True)
-                vote_count.metric("Votes", track["votes"])
-                up, supervote, down, remove = st.columns([1, 1.25, 1, 0.55])
-                if up.button("Upvote", key=f"up-{track['id']}", help="Add one vote", width="stretch"):
-                    if attempt_operation({"kind": "VOTE", "id": track["id"], "delta": 1, "voter": voter_id, "supervote": False}, VIBES[vibe_label]):
-                        st.rerun()
-                if supervote.button("Supervote +3", key=f"super-{track['id']}", help="Add three votes", width="stretch"):
-                    if attempt_operation({"kind": "VOTE", "id": track["id"], "delta": 1, "voter": voter_id, "supervote": True}, VIBES[vibe_label]):
-                        st.rerun()
-                if down.button("Downvote", key=f"down-{track['id']}", help="Remove one vote", width="stretch"):
-                    if attempt_operation({"kind": "VOTE", "id": track["id"], "delta": -1, "voter": voter_id, "supervote": False}, VIBES[vibe_label]):
-                        st.rerun()
-                if remove.button("Remove", key=f"remove-{track['id']}", help="Remove track", width="stretch"):
-                    add_operation("REMOVE", id=track["id"])
+    st.markdown("<div class='section-label'>The queue</div>", unsafe_allow_html=True)
+    if not queue:
+        st.info("No tracks yet. Be the first person to set the tone.")
+    else:
+        next_track = queue[0]
+        runner_up = queue[1] if len(queue) > 1 else None
+        next_info, next_action = st.columns([4, 1], vertical_alignment="center")
+        next_info.markdown(
+            f"<div class='now-playing'>{track_cover_html(next_track.get('artwork', ''), 'now-playing-cover')}"
+            f"<div class='track-body'><div class='eyebrow'>NEXT UP</div>"
+            f"<div class='track-title'>{html.escape(next_track['title'])}</div>"
+            f"<div class='track-meta'>{html.escape(next_track['artist'])} by {html.escape(next_track['by'])} | {next_track['votes']} votes · Score {next_track['score']:.2f}</div></div></div>",
+            unsafe_allow_html=True,
+        )
+        if next_action.button("Play", type="primary", width="stretch"):
+            media = {}
+            if next_track.get("preview"):
+                media = {"preview": next_track["preview"], "artwork": next_track.get("artwork", "")}
+            else:
+                media = find_preview(next_track["title"], next_track["artist"]) or {}
+            playback = {
+                **next_track,
+                **media,
+                "started_at": int(time.time()),
+            }
+            add_operation("POP")
+            set_playback(playback)
+            st.rerun()
+
+        why_headline, why_sub = explain_winner(next_track, runner_up)
+        st.markdown(
+            f"<div class='why-panel'>"
+            f"<div class='eyebrow'>WHY IS THIS NEXT?</div>"
+            f"<div class='why-headline'>{html.escape(why_headline)}</div>"
+            f"<div class='why-sub'>{html.escape(why_sub)}</div>"
+            f"{render_micro_score_bar(next_track)}"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+
+        high_score = max(track["score"] for track in queue) or 1
+        for track in queue:
+            info, vote_count = st.columns([5, 1], vertical_alignment="center")
+            reason_line = (
+                f"Votes {track['vote_pts']:.0f} + Wait {track['wait_pts']:.2f} ({track['wait_label']}) + "
+                f"{track['vibe_label']} {track['vibe_pts']:.2f} = {track['score']:.2f}"
+            )
+            info.markdown(
+                f"<div class='track-card'>{track_cover_html(track.get('artwork', ''))}"
+                f"<div class='track-body'><div class='track-title'>#{track['rank']} {html.escape(track['title'])}</div>"
+                f"<div class='track-meta'>{html.escape(track['artist'])} by {html.escape(track['by'])}</div>"
+                f"<div class='track-reason'>{html.escape(reason_line)}</div></div></div>",
+                unsafe_allow_html=True,
+            )
+            vote_count.metric("Votes", track["votes"])
+            up, supervote, down, remove = st.columns([1, 1.25, 1, 0.55])
+            if up.button("Upvote", key=f"up-{track['id']}", help="Add one vote", width="stretch"):
+                if attempt_operation({"kind": "VOTE", "id": track["id"], "delta": 1, "voter": voter_id, "supervote": False}, vibe_value):
                     st.rerun()
-                st.progress(min(track["score"] / high_score, 1.0), text=f"Queue score {track['score']:.1f}")
+            if supervote.button("Supervote +3", key=f"super-{track['id']}", help="Add three votes", width="stretch"):
+                if attempt_operation({"kind": "VOTE", "id": track["id"], "delta": 1, "voter": voter_id, "supervote": True}, vibe_value):
+                    st.rerun()
+            if down.button("Downvote", key=f"down-{track['id']}", help="Remove one vote", width="stretch"):
+                if attempt_operation({"kind": "VOTE", "id": track["id"], "delta": -1, "voter": voter_id, "supervote": False}, vibe_value):
+                    st.rerun()
+            if remove.button("Remove", key=f"remove-{track['id']}", help="Remove track", width="stretch"):
+                add_operation("REMOVE", id=track["id"])
+                st.rerun()
+            st.progress(min(track["score"] / high_score, 1.0), text=f"Queue score {track['score']:.2f}")
+
+        st.markdown("<div class='section-label'>Queue score breakdown</div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.caption(f"Stacked contribution of Votes, Wait bonus ({TIME_WEIGHT}/s), and {vibe_label} vibe bonus. Hover any bar for details.")
+            render_score_breakdown_chart(queue)
 
     if played:
         with st.expander(f"Played history ({len(played)})"):
@@ -349,4 +767,32 @@ def live_room():
         st.warning(feedback_for(error))
 
 
-live_room()
+with queue_column:
+    live_room()
+
+with add_column:
+    st.markdown("<div class='section-label'>Make a request</div>", unsafe_allow_html=True)
+    nonce = st.session_state.get("request_nonce", 0)
+    with st.form("add_track", clear_on_submit=False):
+        title = st.text_input("Track title", placeholder="Song title", key=f"req_title_{nonce}")
+        artist = st.text_input("Artist", placeholder="Artist name", key=f"req_artist_{nonce}")
+        votes = st.number_input("Starting votes", min_value=0, max_value=2, value=0, key=f"req_votes_{nonce}")
+        energy = st.slider("Energy", 0.0, 1.0, 0.55, 0.05, key=f"req_energy_{nonce}")
+        submitted = st.form_submit_button("Find & add to queue", type="primary", width="stretch")
+        if submitted:
+            if not title.strip() or not artist.strip():
+                st.warning("Add both a track title and artist.")
+            else:
+                st.session_state["pending_request"] = {
+                    "title": title.strip(),
+                    "artist": artist.strip(),
+                    "by": display_name.strip() or "guest",
+                    "votes": int(votes),
+                    "energy": float(energy),
+                }
+                st.session_state["dialog_error"] = None
+                st.session_state["show_confirm_dialog"] = True
+    st.caption("We'll search for matching songs so you can confirm before adding. Start with up to 2 votes; Supervote adds +3 every 10 minutes.")
+
+if st.session_state.get("show_confirm_dialog"):
+    confirm_song_dialog(VIBES[vibe_label])
