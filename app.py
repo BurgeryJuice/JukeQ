@@ -1,5 +1,6 @@
 """JukeQ shared music room. Run with: streamlit run app.py"""
 import html
+import hmac
 import json
 import os
 import sqlite3
@@ -8,6 +9,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from collections import Counter
 from pathlib import Path
 
 import altair as alt
@@ -26,6 +28,8 @@ EXE = next(
 VIBES = {"Warm-Up": 0, "Peak Hype": 1, "Wind-Down": 2}
 VIBE_LABELS = {value: label for label, value in VIBES.items()}
 TIME_WEIGHT = 0.005
+ADMIN_PASSWORD = os.environ.get("JUKEQ_ADMIN_PASSWORD", "")
+ROOM_CODE = os.environ.get("JUKEQ_ROOM_CODE", "")
 SCORE_COLORS = {
     "Votes": "#c9ff4a",
     "Wait bonus": "#48bfe3",
@@ -120,6 +124,7 @@ def initialise_room():
         )
         connection.execute("INSERT OR IGNORE INTO room_state VALUES ('next_track_id', '1')")
         connection.execute("INSERT OR IGNORE INTO room_state VALUES ('now_playing', 'null')")
+        connection.execute("INSERT OR IGNORE INTO room_state VALUES ('room_vibe', '0')")
 
 
 def current_playback():
@@ -133,6 +138,22 @@ def set_playback(track):
         connection.execute(
             "UPDATE room_state SET value = ? WHERE key = 'now_playing'",
             (json.dumps(track),),
+        )
+
+
+def current_room_vibe():
+    with db_connection() as connection:
+        row = connection.execute("SELECT value FROM room_state WHERE key = 'room_vibe'").fetchone()
+    return int(row["value"])
+
+
+def set_room_vibe(vibe):
+    if vibe not in VIBE_LABELS:
+        raise ValueError(f"Unknown room vibe: {vibe}")
+    with db_connection() as connection:
+        connection.execute(
+            "UPDATE room_state SET value = ? WHERE key = 'room_vibe'",
+            (str(vibe),),
         )
 
 
@@ -163,6 +184,11 @@ def reset_room():
         connection.execute("DELETE FROM operations")
         connection.execute("UPDATE room_state SET value = '1' WHERE key = 'next_track_id'")
         connection.execute("UPDATE room_state SET value = 'null' WHERE key = 'now_playing'")
+        connection.execute("UPDATE room_state SET value = '0' WHERE key = 'room_vibe'")
+
+
+def save_room_vibe():
+    set_room_vibe(VIBES[st.session_state["admin_room_vibe"]])
 
 
 def touch_visitor(user_id, display_name):
@@ -179,6 +205,12 @@ def active_listener_count():
         return connection.execute(
             "SELECT COUNT(*) FROM visitors WHERE last_seen >= ?", (int(time.time()) - 45,)
         ).fetchone()[0]
+
+
+def visitor_display_names():
+    with db_connection() as connection:
+        rows = connection.execute("SELECT user_id, display_name FROM visitors").fetchall()
+    return {row["user_id"]: row["display_name"] for row in rows}
 
 
 def ensure_built():
@@ -456,6 +488,172 @@ def render_score_breakdown_chart(queue):
     st.altair_chart(chart, width="stretch", theme=None)
 
 
+def render_analytics_chart(chart):
+    styled_chart = (
+        chart.configure(background="#111317")
+        .configure_view(strokeWidth=0, fill="#111317")
+        .configure_axis(
+            domainColor="#2a2e36",
+            tickColor="#2a2e36",
+            labelColor="#9aa0a8",
+            titleColor="#a5aa9e",
+            gridColor="#25272d",
+        )
+        .configure_legend(labelColor="#d5d8de", titleColor="#a5aa9e")
+    )
+    st.altair_chart(styled_chart, width="stretch", theme=None)
+
+
+def render_room_activity_chart(operations):
+    event_labels = {
+        "ADD": "Requests",
+        "VOTE": "Vote actions",
+        "POP": "Tracks started",
+        "REMOVE": "Tracks removed",
+    }
+    cutoff = int(time.time()) - 24 * 60 * 60
+    rows = [
+        {"Timestamp": int(operation["ts"]), "Event": event_labels[operation["kind"]]}
+        for operation in operations
+        if operation["kind"] in event_labels and int(operation["ts"]) >= cutoff
+    ]
+    if not rows:
+        st.info("No room activity recorded in the last 24 hours.")
+        return
+
+    activity = pd.DataFrame(rows)
+    activity["Interval"] = pd.to_datetime(activity["Timestamp"], unit="s").dt.floor("5min")
+    activity = (
+        activity.groupby(["Interval", "Event"])
+        .size()
+        .rename("Actions")
+        .reset_index()
+    )
+    chart = (
+        alt.Chart(activity)
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("Interval:T", title="Time (5-minute intervals)"),
+            y=alt.Y("Actions:Q", title="Actions"),
+            color=alt.Color("Event:N", title=None),
+            tooltip=[
+                alt.Tooltip("Interval:T", title="Interval", format="%b %d %H:%M"),
+                alt.Tooltip("Event:N", title="Activity"),
+                alt.Tooltip("Actions:Q", title="Actions"),
+            ],
+        )
+        .properties(height=230)
+    )
+    render_analytics_chart(chart)
+
+
+def render_wait_time_chart(operations, played):
+    added_at = {
+        int(operation["id"]): int(operation["ts"])
+        for operation in operations
+        if operation["kind"] == "ADD" and operation.get("id") is not None
+    }
+    pop_events = [operation for operation in operations if operation["kind"] == "POP"]
+    waits = []
+    for event, track in zip(pop_events, played):
+        track_id = int(track["id"])
+        if event.get("id") is not None and int(event["id"]) != track_id:
+            continue
+        requested_at = added_at.get(track_id)
+        if requested_at is not None:
+            wait_seconds = max(0, int(event["ts"]) - requested_at)
+            waits.append(
+                {
+                    "Track": track["title"],
+                    "WaitMinutes": wait_seconds / 60,
+                    "WaitSeconds": wait_seconds,
+                }
+            )
+
+    if not waits:
+        st.info("Start a queued track to begin collecting wait-time data.")
+        return
+
+    wait_data = pd.DataFrame(waits)
+    median_wait = format_wait_seconds(round(wait_data["WaitSeconds"].median()))
+    st.caption(f"{len(waits)} tracks started · median wait: {median_wait}.")
+    chart = (
+        alt.Chart(wait_data)
+        .mark_bar(cornerRadiusEnd=3)
+        .encode(
+            x=alt.X(
+                "WaitMinutes:Q",
+                bin=alt.Bin(maxbins=12),
+                title="Minutes from request to start",
+            ),
+            y=alt.Y("count():Q", title="Tracks"),
+            tooltip=[alt.Tooltip("count():Q", title="Tracks in this range")],
+        )
+        .properties(height=230)
+    )
+    render_analytics_chart(chart)
+
+
+def render_participation_chart(operations):
+    names = visitor_display_names()
+    counts = Counter()
+    for operation in operations:
+        if operation["kind"] == "ADD":
+            requester_id = str(operation.get("requester_id") or "")
+            display_name = names.get(requester_id)
+            participant = (
+                f"{display_name} · {requester_id[-4:]}"
+                if display_name and requester_id
+                else str(operation.get("by") or "Guest")
+            )
+            counts[(participant, "Requests")] += 1
+        elif operation["kind"] == "VOTE":
+            voter_id = str(operation.get("voter") or "")
+            display_name = names.get(voter_id)
+            participant = (
+                f"{display_name} · {voter_id[-4:]}"
+                if display_name and voter_id
+                else f"Guest · {voter_id[-4:]}" if voter_id else "Guest"
+            )
+            counts[(participant, "Vote actions")] += 1
+
+    if not counts:
+        st.info("No requests or votes recorded yet.")
+        return
+
+    totals = Counter()
+    for (participant, _), count in counts.items():
+        totals[participant] += count
+    top_participants = {name for name, _ in totals.most_common(10)}
+    rows = [
+        {"Participant": name, "Activity": activity, "Actions": count, "Total": totals[name]}
+        for (name, activity), count in counts.items()
+        if name in top_participants
+    ]
+    participation = pd.DataFrame(rows)
+    chart = (
+        alt.Chart(participation)
+        .mark_bar()
+        .encode(
+            x=alt.X("Actions:Q", title="Requests or vote actions"),
+            y=alt.Y(
+                "Participant:N",
+                sort=alt.SortField(field="Total", order="descending"),
+                title=None,
+            ),
+            color=alt.Color("Activity:N", title=None),
+            tooltip=[
+                alt.Tooltip("Participant:N", title="Participant"),
+                alt.Tooltip("Activity:N", title="Activity"),
+                alt.Tooltip("Actions:Q", title="Count"),
+            ],
+        )
+        .properties(height=max(180, len(top_participants) * 34))
+    )
+    st.caption("Top 10 by requests plus vote actions; participant names are self-selected.")
+    render_analytics_chart(chart)
+
+
 def is_already_queued(queue, title, artist):
     t_key = title.strip().lower()
     a_key = artist.strip().lower()
@@ -496,22 +694,67 @@ def attempt_operation(operation, vibe):
 
 apply_theme()
 initialise_room()
-if "user_id" not in st.query_params:
-    st.query_params["user_id"] = uuid.uuid4().hex[:10]
-user_id = st.query_params["user_id"]
+st.session_state.setdefault("user_id", uuid.uuid4().hex[:10])
+user_id = st.session_state["user_id"]
 st.session_state.setdefault("display_name", f"Listener {user_id[-4:]}")
 
-brand, listener, mood, samples, reset = st.columns([2.2, 2, 1.4, 1.2, 0.7], vertical_alignment="bottom")
+if not ROOM_CODE:
+    st.error("LAN access is locked until the host sets JUKEQ_ROOM_CODE.")
+    st.stop()
+if not st.session_state.get("room_joined"):
+    st.markdown("## Join the party room")
+    room_code_attempt = st.text_input("Room access code", type="password")
+    if st.button("Join room", type="primary"):
+        if hmac.compare_digest(room_code_attempt, ROOM_CODE):
+            st.session_state["room_joined"] = True
+            st.rerun()
+        else:
+            st.error("Incorrect room access code.")
+    st.stop()
+
+is_admin = bool(ADMIN_PASSWORD and st.session_state.get("is_admin"))
+brand, listener, mood, access = st.columns([2.2, 2, 1.4, 1.2], vertical_alignment="bottom")
 brand.markdown("<div class='topline'><div class='brand'><span class='brand-mark'>//</span>JukeQ</div><div class='online'><i></i>Shared music room</div></div>", unsafe_allow_html=True)
 display_name = listener.text_input("Listener", key="display_name", label_visibility="collapsed", placeholder="Your name")
-vibe_label = mood.selectbox("Mood", list(VIBES), key="room_mood", label_visibility="collapsed")
-if samples.button("Sample set", width="stretch"):
-    for track in DEMO_TRACKS:
-        add_operation("ADD", id=allocate_track_id(), title=track[0], artist=track[1], by=track[2], votes=track[3], energy=track[4])
-    st.rerun()
-if reset.button("Reset", width="stretch"):
-    reset_room()
-    st.rerun()
+if is_admin:
+    st.session_state["admin_room_vibe"] = VIBE_LABELS[current_room_vibe()]
+    mood.selectbox(
+        "Shared room mood",
+        list(VIBES),
+        key="admin_room_vibe",
+        label_visibility="collapsed",
+        on_change=save_room_vibe,
+    )
+else:
+    mood.markdown(
+        f"<div class='section-label'>ROOM MOOD</div><div>{html.escape(VIBE_LABELS[current_room_vibe()])} · host controlled</div>",
+        unsafe_allow_html=True,
+    )
+
+if not ADMIN_PASSWORD:
+    access.caption("Admin disabled: set JUKEQ_ADMIN_PASSWORD on the host.")
+else:
+    with access.popover("Admin controls" if is_admin else "Admin login"):
+        if is_admin:
+            st.success("Host controls unlocked for this session.")
+        else:
+            password_attempt = st.text_input("Admin password", type="password", key="admin_password_attempt")
+            if st.button("Unlock controls", type="primary", width="stretch"):
+                if hmac.compare_digest(password_attempt, ADMIN_PASSWORD):
+                    st.session_state["is_admin"] = True
+                    st.rerun()
+                else:
+                    st.error("Incorrect admin password.")
+
+if is_admin:
+    sample_col, reset_col = st.columns([1, 1])
+    if sample_col.button("Load sample set", width="stretch"):
+        for track in DEMO_TRACKS:
+            add_operation("ADD", id=allocate_track_id(), title=track[0], artist=track[1], by=track[2], votes=track[3], energy=track[4])
+        st.rerun()
+    if reset_col.button("Reset room", width="stretch"):
+        st.session_state["show_room_reset_dialog"] = True
+        st.rerun()
 
 build_error = ensure_built()
 if build_error:
@@ -519,13 +762,26 @@ if build_error:
     st.code(build_error)
     st.stop()
 
-voter_id = f"{display_name.strip() or 'guest'}@{user_id}"
+voter_id = user_id
 touch_visitor(user_id, display_name.strip())
 
 def clear_confirm_dialog():
     st.session_state["show_confirm_dialog"] = False
     st.session_state["pending_request"] = None
     st.session_state["dialog_error"] = None
+
+
+@st.dialog("Reset the shared room?")
+def confirm_room_reset_dialog():
+    st.warning("This clears the queue, playback, and played history for everyone.")
+    confirm, cancel = st.columns(2)
+    if confirm.button("Reset room", type="primary", width="stretch"):
+        reset_room()
+        st.session_state["show_room_reset_dialog"] = False
+        st.rerun()
+    if cancel.button("Cancel", width="stretch"):
+        st.session_state["show_room_reset_dialog"] = False
+        st.rerun()
 
 
 def commit_track_add(title, artist, by, votes, energy, vibe_value, artwork="", preview="", album=""):
@@ -535,6 +791,7 @@ def commit_track_add(title, artist, by, votes, energy, vibe_value, artwork="", p
         "title": title.strip(),
         "artist": artist.strip(),
         "by": by.strip() or "guest",
+        "requester_id": user_id,
         "votes": int(votes),
         "energy": float(energy),
     }
@@ -644,7 +901,7 @@ def confirm_song_dialog(vibe_value):
         st.rerun()
 
 
-st.markdown("""<section class="hero"><div class="eyebrow">COLLABORATIVE PLAYLIST</div><h1>Let the room choose.</h1><p>Every request is live. Rally votes and move the song you want to hear to the front.</p></section>""", unsafe_allow_html=True)
+st.markdown("""<section class="hero"><div class="eyebrow">COLLABORATIVE PLAYLIST</div><h1>Let the room choose.</h1><p>Guests shape the queue. The host PC controls what plays.</p></section>""", unsafe_allow_html=True)
 
 if st.session_state.get("toast_message"):
     st.toast(st.session_state.pop("toast_message"))
@@ -657,7 +914,8 @@ def live_room():
     touch_visitor(user_id, display_name.strip())
     operations = room_operations()
     now = int(time.time())
-    vibe_value = VIBES[vibe_label]
+    vibe_value = current_room_vibe()
+    vibe_label = VIBE_LABELS[vibe_value]
     try:
         raw_queue, played, errors = run_c(build_script(operations, vibe_value, now))
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -667,7 +925,7 @@ def live_room():
     queue = enrich_queue_scores(raw_queue, operations, vibe_value, now)
 
     stat_one, stat_two, stat_three = st.columns(3)
-    stat_one.metric("Active listeners", active_listener_count())
+    stat_one.metric("Active room users", active_listener_count())
     stat_two.metric("Queued tracks", len(queue))
     stat_three.metric("Played tracks", len(played))
     stat_four, stat_five, stat_six = st.columns(3)
@@ -694,7 +952,7 @@ def live_room():
             f"<div class='track-meta'>{html.escape(current['artist'])} by {html.escape(current['by'])}</div></div></div>",
             unsafe_allow_html=True,
         )
-    render_shared_audio(current, time.time())
+    st.caption(f"Shared mood: {vibe_label} · Audio plays on the host PC.")
 
     st.markdown("<div class='section-label'>The queue</div>", unsafe_allow_html=True)
     if not queue:
@@ -710,7 +968,7 @@ def live_room():
             f"<div class='track-meta'>{html.escape(next_track['artist'])} by {html.escape(next_track['by'])} | {next_track['votes']} votes · Score {next_track['score']:.2f}</div></div></div>",
             unsafe_allow_html=True,
         )
-        if next_action.button("Play", type="primary", width="stretch"):
+        if is_admin and next_action.button("Play on host", type="primary", width="stretch"):
             media = {}
             if next_track.get("preview"):
                 media = {"preview": next_track["preview"], "artwork": next_track.get("artwork", "")}
@@ -721,9 +979,11 @@ def live_room():
                 **media,
                 "started_at": time.time(),
             }
-            add_operation("POP")
+            add_operation("POP", id=next_track["id"])
             set_playback(playback)
             st.rerun()
+        elif not is_admin:
+            next_action.caption("Host admin controls playback")
 
         why_headline, why_sub = explain_winner(next_track, runner_up)
         st.markdown(
@@ -751,7 +1011,10 @@ def live_room():
                 unsafe_allow_html=True,
             )
             vote_count.metric("Votes", track["votes"])
-            up, supervote, down, remove = st.columns([1, 1.25, 1, 0.55])
+            if is_admin:
+                up, supervote, down, remove = st.columns([1, 1.25, 1, 0.55])
+            else:
+                up, supervote, down = st.columns([1, 1.25, 1])
             if up.button("Upvote", key=f"up-{track['id']}", help="Add one vote", width="stretch"):
                 if attempt_operation({"kind": "VOTE", "id": track["id"], "delta": 1, "voter": voter_id, "supervote": False}, vibe_value):
                     st.rerun()
@@ -761,7 +1024,7 @@ def live_room():
             if down.button("Downvote", key=f"down-{track['id']}", help="Remove one vote", width="stretch"):
                 if attempt_operation({"kind": "VOTE", "id": track["id"], "delta": -1, "voter": voter_id, "supervote": False}, vibe_value):
                     st.rerun()
-            if remove.button("Remove", key=f"remove-{track['id']}", help="Remove track", width="stretch"):
+            if is_admin and remove.button("Remove", key=f"remove-{track['id']}", help="Remove track", width="stretch"):
                 add_operation("REMOVE", id=track["id"])
                 st.rerun()
             st.progress(min(track["score"] / high_score, 1.0), text=f"Queue score {track['score']:.2f}")
@@ -775,12 +1038,31 @@ def live_room():
         with st.expander(f"Played history ({len(played)})"):
             st.dataframe(pd.DataFrame(played)[["title", "artist", "by", "votes", "score"]].rename(columns=str.title), hide_index=True, width="stretch")
 
+    with st.expander("Room analytics", expanded=False):
+        st.subheader("Room activity · last 24 hours")
+        render_room_activity_chart(operations)
+        st.subheader("Wait before playback")
+        render_wait_time_chart(operations, played)
+        st.subheader("Participation")
+        render_participation_chart(operations)
+
     for error in dict.fromkeys(errors):
         st.warning(feedback_for(error))
 
 
 with queue_column:
     live_room()
+    if is_admin:
+        st.markdown("<div class='section-label'>Host PC player</div>", unsafe_allow_html=True)
+        host_playback = current_playback()
+        if host_playback:
+            st.caption(
+                f"Playing here only: {host_playback['title']} · guests can control the queue, not audio."
+            )
+            if st.button("Stop playback", key="stop-host-playback", width="stretch"):
+                set_playback(None)
+                st.rerun()
+        render_shared_audio(host_playback, time.time())
 
 with add_column:
     st.markdown("<div class='section-label'>Make a request</div>", unsafe_allow_html=True)
@@ -807,4 +1089,7 @@ with add_column:
     st.caption("We'll search for matching songs so you can confirm before adding. Start with up to 2 votes; Supervote adds +3 every 10 minutes.")
 
 if st.session_state.get("show_confirm_dialog"):
-    confirm_song_dialog(VIBES[vibe_label])
+    confirm_song_dialog(current_room_vibe())
+
+if st.session_state.get("show_room_reset_dialog") and is_admin:
+    confirm_room_reset_dialog()
