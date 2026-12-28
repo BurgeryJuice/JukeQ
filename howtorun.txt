@@ -1,0 +1,28 @@
+b-day version. Do a phone-to-PC connection check before the demo—some college Wi-Fi blocks devices from reaching one another.
+
+1. Prepare the host PC
+In VS Code, open the project folder and choose a PowerShell integrated terminal. Install dependencies once:
+
+The C queue engine needs GCC and GNU Make. Check they’re available:
+
+If they are, build the engine before your presentation:
+
+2. Start the room
+In that same terminal, set temporary demo values and start the host. Don’t reuse a personal password:
+
+Keep the terminal open. On the PC, visit http://localhost:8501, enter the room code, then use Admin login and enter the admin password. Load the sample set if you want a populated queue.
+
+3. Connect your phone
+Connect the phone to the same Wi-Fi as the PC.
+In another terminal, run ipconfig. Find the PC’s IPv4 address for the Wi-Fi adapter.
+On the phone, open http://<that-IPv4-address>:8501 and enter the room code.
+From the phone, request a track and vote. It should appear on the PC and update on the phone within about five seconds.
+4. Demonstrate host-only playback
+On the PC, choose Play on host, then enable audio in the host player if prompted. Sound should come from the PC; the phone is only a queue remote. You can also show that changing the shared mood updates the queue, and that reset asks for confirmation.
+
+5. Show the new room analytics
+Expand Room analytics below the queue. The activity chart groups requests, votes, starts, and removals into five-minute intervals for the last 24 hours. The wait-time histogram shows request-to-start delay, and the participation chart compares requests and vote actions by participant. Request a track and vote from the phone, then start a track from the PC to populate all three charts.
+
+If the phone can’t connect, check the Windows Firewall prompt and make sure the network allows device-to-device connections. If the college Wi-Fi isolates devices, try a private hotspot or router that you control, with both devices connected to it. Don’t expose the port through router port forwarding.
+
+You don’t need to run the C tests just to demonstrate the app. Stop the server afterward with Ctrl+C.
