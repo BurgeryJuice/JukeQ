@@ -14,6 +14,8 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
+from audio_sync import render_shared_audio
+
 
 ROOT = Path(__file__).resolve().parent
 DATABASE = ROOT / "jukeq_room.db"
@@ -667,7 +669,19 @@ def live_room():
     stat_one, stat_two, stat_three = st.columns(3)
     stat_one.metric("Active listeners", active_listener_count())
     stat_two.metric("Queued tracks", len(queue))
-    stat_three.metric("Played tonight", len(played))
+    stat_three.metric("Played tracks", len(played))
+    stat_four, stat_five, stat_six = st.columns(3)
+    stat_four.metric("Votes in queue", sum(track["votes"] for track in queue))
+    stat_five.metric(
+        "Average score",
+        f"{sum(track['score'] for track in queue) / len(queue):.2f}" if queue else "—",
+    )
+    stat_six.metric(
+        "Average wait",
+        format_wait_seconds(round(sum(track["wait_seconds"] for track in queue) / len(queue)))
+        if queue
+        else "—",
+    )
 
     if st.session_state.get("action_feedback"):
         st.error(st.session_state["action_feedback"], icon=":material/error:")
@@ -680,9 +694,7 @@ def live_room():
             f"<div class='track-meta'>{html.escape(current['artist'])} by {html.escape(current['by'])}</div></div></div>",
             unsafe_allow_html=True,
         )
-        if current.get("preview"):
-            elapsed = max(0, int(time.time()) - int(current["started_at"]))
-            st.audio(current["preview"], start_time=elapsed, autoplay=True)
+    render_shared_audio(current, time.time())
 
     st.markdown("<div class='section-label'>The queue</div>", unsafe_allow_html=True)
     if not queue:
@@ -707,7 +719,7 @@ def live_room():
             playback = {
                 **next_track,
                 **media,
-                "started_at": int(time.time()),
+                "started_at": time.time(),
             }
             add_operation("POP")
             set_playback(playback)
