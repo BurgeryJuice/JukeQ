@@ -14,9 +14,52 @@ env/
 
 # Environment variables & secrets
 .env
+.env.*
+!.env.example
+
+# Streamlit configuration and local secrets
+.streamlit/
 
 # OS & Editor files
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Local databases and SQLite journals
+*.db
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+*-journal
+
+# Compiled C binaries and objects
+*.exe
+*.o
+*.obj
+*.a
+*.so
+*.dll
+*.dylib
+/smart_party_queue
+/test_pq
+/test_rules
+
+# Python test, lint, and coverage output
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+
+# Build output and temporary files
+build/
+dist/
+*.log
+*.tmp
+*.bak
 
